@@ -258,8 +258,10 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		c.tailStdPipe(stderrPath, request.Hooks.OnExecuteStderr, done)
 	})
 
-	mp, err := launchManaged(cmd)
+	groupTracker := newCommandGroupTracker()
+	mp, err := launchManaged(cmd, withBeforeReap(groupTracker.beforeReapHook(cmd)))
 	if err != nil {
+		groupTracker.release()
 		close(done)
 		wg.Wait()
 		startErr := credentialStartHint(err, cred)
@@ -282,18 +284,23 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		return nil
 	}
 
+	defer groupTracker.release()
+
+	pid := cmd.Process.Pid
 	kernel := &commandKernel{
-		pid:          cmd.Process.Pid,
+		pid:          pid,
 		stdoutPath:   stdoutPath,
 		stderrPath:   stderrPath,
 		startedAt:    startAt,
 		running:      true,
 		content:      request.commandContent(),
 		isBackground: false,
+		managed:      mp,
+		waitDone:     done,
+		groupTracker: groupTracker,
 	}
 	c.storeCommandKernel(session, kernel)
 
-	pid := cmd.Process.Pid
 	var timedOut bool
 	watcherDone := make(chan struct{})
 	safego.Go(func() {
@@ -310,6 +317,10 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 					return
 				default:
 				}
+				// Foreground commands are detached from the SSE connection
+				// by default; CancelOnDisconnect binds them to the request
+				// context. Kill the group on cancellation (timeout, opt-in
+				// disconnect, or Interrupt) so children don't outlive it.
 				timedOut = cancelCommandProcessGroup(ctx, mp, pid, killCommandProcessGroup)
 				return
 			case sig := <-signals:
@@ -355,6 +366,8 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	if timedOut {
 		eName = "CommandTimeout"
 		errorMessage = fmt.Sprintf("command timed out after %s: %s", request.Timeout, errorMessage)
+	} else if clientDisconnected(request) {
+		errorMessage = "client disconnected: " + errorMessage
 	}
 
 	request.Hooks.OnExecuteError(&execute.ErrorOutput{
@@ -422,7 +435,8 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		defer devNull.Close()
 	}
 
-	mp, err := launchManaged(cmd)
+	groupTracker := newCommandGroupTracker()
+	mp, err := launchManaged(cmd, withBeforeReap(groupTracker.beforeReapHook(cmd)))
 	kernel := &commandKernel{
 		pid:          -1,
 		stdoutPath:   stdoutPath,
@@ -433,6 +447,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		isBackground: true,
 	}
 	if err != nil {
+		groupTracker.release()
 		cancel()
 		_ = pipe.Close()
 		startErr := credentialStartHint(err, cred)
@@ -447,14 +462,18 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	// can find the session immediately after Execute returns. Previously
 	// this happened inside the goroutine, creating a race where the HTTP
 	// handler could return before the kernel was stored.
+	done := make(chan struct{})
 	pid := cmd.Process.Pid
 	kernel.pid = pid
+	kernel.managed = mp
+	kernel.waitDone = done
+	kernel.groupTracker = groupTracker
 	c.storeCommandKernel(session, kernel)
 
-	done := make(chan struct{})
 	watcherDone := make(chan struct{})
 	var timedOut bool
 	safego.Go(func() {
+		defer groupTracker.release()
 		defer pipe.Close()
 
 		waitErr := mp.Wait()
